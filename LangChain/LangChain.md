@@ -448,3 +448,65 @@ print(f"解析后的数据: {parsed}")
 - partial=False（默认/严格模式）：用于最终结果场景。要求 JSON 必须完整合法，否则抛出 OutputParserException。
 
  JsonOutputParser 也存在局限性：它依赖模型"听懂"格式说明。如果模型太小或 prompt 写得太弱，可能输出不合法的 JSON（缺括号、多了文字等），导致解析失败。
+
+### 4.3 with_structured_output
+
+​	with_structured_output() 是 LangChain 提供的一个方法。它不是通过 Prompt 去"请求"模型输出 JSON，而是直接告诉 API"请把结果按这个结构返回给我"。它和JsonOutputParser的区别如下表所示：
+
+| 对比维度     | JsonOutputParser                       | with_structured_output                     |
+| :----------- | :------------------------------------- | :----------------------------------------- |
+| **实现原理** | 写 Prompt → 模型"听劝"输出 JSON → 解析 | 调 API 参数 → 厂商引擎强制约束 → 直接返回  |
+| **格式保证** | 依赖模型听话程度                       | API 层面 100% 保证                         |
+| **返回类型** | Python `dict`（普通字典）              | Pydantic 对象（带类型、可访问）            |
+| **适用模型** | 任何模型                               | 需厂商支持（OpenAI、Anthropic、Google 等） |
+
+使用示例入下：
+
+```python
+import os
+from pathlib import Path
+from dotenv import load_dotenv
+load_dotenv(Path(__file__).resolve().parent / ".env")
+
+from langchain_openai import ChatOpenAI
+from pydantic import BaseModel, Field
+
+# ---------- Step 1: 用 Pydantic 定义你想要的输出结构 ----------
+# 这里的 Field 里的 description 是给 LLM 看的"字段含义说明"
+class MovieReview(BaseModel):
+    title: str = Field(description="电影标题")
+    director: str = Field(description="导演姓名")
+    year: int = Field(description="上映年份")
+    rating: float = Field(description="评分，0.0~10.0之间的浮点数")
+    genres: list[str] = Field(description="类型标签列表，如 ['科幻', '冒险']")
+    one_sentence_summary: str = Field(description="一句话剧情概括，不超过50字")
+
+# ---------- Step 2: 创建 LLM 并绑定结构化输出 ----------
+llm = ChatOpenAI(
+    model=os.environ["OPENAI_MODEL"],
+    temperature=0.0,
+    base_url=os.getenv("OPENAI_BASE_URL") or None,
+    api_key=os.environ["OPENAI_API_KEY"],
+)
+
+# 关键一步：with_structured_output 返回一个新的"能结构化输出的 LLM"
+# DeepSeek 等兼容接口需要用函数调用模式；OpenAI 官方接口也支持这种写法
+structured_llm = llm.with_structured_output(schema=MovieReview, method="function_calling")
+
+# ---------- Step 3: 调用——直接拿到 Pydantic 对象！----------
+# 传自然语言就行，不需要写任何"请输出JSON"的 Prompt！
+result = structured_llm.invoke("请评价电影《星际穿越》(Interstellar)")
+
+# 返回的是 MovieReview 对象，直接 .字段名 访问
+print(f"返回类型: {type(result)}")               # <class 'MovieReview'>
+print(f"片名: {result.title}")                   # 星际穿越
+print(f"导演: {result.director}")                # 克里斯托弗·诺兰
+print(f"年份: {result.year}")                    # 2014
+print(f"评分: {result.rating}/10")               # 9.0
+print(f"标签: {', '.join(result.genres)}")       # 科幻, 冒险, 剧情
+print(f"简介: {result.one_sentence_summary}")
+```
+
+使用 DeepSeek 的 OpenAI 兼容接口，它的原生结构化输出（json_schema）暂不可用，调用时要显式指定 method="function_calling"；OpenAI 官方接口可以省略该参数。
+
+它最重要的优势就是出现厂商切换时，后面的 with_structured_output 调用方式一行都不用改。
