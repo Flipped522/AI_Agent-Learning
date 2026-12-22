@@ -97,5 +97,279 @@ model = init_chat_model(
 print(model.invoke("给刚学完 Python 列表的学习者安排一道字典入门练习。").text)
 ```
 
+## 3. 提示词模版
 
+### 3.1 定义
 
+提示词模版（Prompt Template）能将Prompt中的固定部分与可变部分分开，通过传入不同变量值，可以生成不同的完整Prompt。
+
+常见的提示词模板架构如下：
+
+```mermaid
+graph TD
+    Base["BasePromptTemplate（基类）"]
+    Base --> Str["StringPromptTemplate"]
+    Base --> ChatBase["BaseChatPromptTemplate"]
+    Base --> MsgBase["BaseMessagePromptTemplate"]
+
+    Str --> PT["PromptTemplate"]
+    PT --> FS["FewShotPromptTemplate"]
+    ChatBase --> CPT["ChatPromptTemplate"]
+    MsgBase --> MP["MessagesPlaceholder"]
+```
+其中常见的为`PromptTemplate`、`ChatPromptTemplate`、`MessagePlaceholder`和`FewShotPromptTemplate`。
+
+- PromptTemplate：输入为变量字典，输出为一个纯文本字符串，不涉及对话的场景。
+- ChatPromptTemplate：输入为变量字典 ，输出为一个消息列表（含角色）。
+- MessagesPlaceholder：输入为变量字典和消息列表，输出为嵌入了历史对话的消息列表，适合在多轮对话中插入前面的聊天记录。
+- FewShotPromptTemplate：输入为变量字典和示例集，输出为前面拼接了示例的完整Prompt，适合让模型 按照示例格式回答问题。
+
+提示词模板具体的工作方式如下：
+
+```mermaid
+graph TD
+    A["变量值字典（如 {'topic': 'AI'}）"] --> B["模板引擎格式化（把 {topic} 替换成 'AI'）"]
+    B --> C["生成 PromptValue 对象（一种统一中间格式）"]
+    C --> D["交给聊天模型 / LLM"]
+```
+其中`PromptValue`为模版输出的统一包装，如果后面接的是聊天模型，它会自动转换成消息列表，如果接的是传统的LLM，它就会转换成字符串。
+
+### 3.2 PromptTemplate
+
+PromptTemplate只将变量替换成对应的值，并生成一个字符串。
+
+```python
+from langchain_core.prompts import PromptTemplate
+
+# ============================================================
+# 方式一：from_template() 类方法 —— 最推荐，自动识别变量
+# ============================================================
+# 你只需写模板字符串，LangChain 会自动识别花括号 {} 里的变量名
+prompt = PromptTemplate.from_template(
+    "请用{style}风格，写一篇关于{topic}的短文，字数不超过{words}字。"
+)
+
+# .invoke() 方法接收一个字典：key 是变量名，value 是你要填的值
+result = prompt.invoke({"style": "幽默", "topic": "程序员的一天", "words": "100"})
+print(result)
+# 输出结果：text='请用幽默风格，写一篇关于程序员的一天的短文，字数不超过100字。'
+# 注意：result 的类型是 PromptValue，不是一个普通 str
+# 它内部包含了一个 .text 属性可以取到字符串
+
+# ============================================================
+# 方式二：构造函数 + 显式声明 input_variables
+# ============================================================
+# 如果你想让代码更"自描述"（其他开发者一眼就知道有哪些变量），用这种方式
+prompt2 = PromptTemplate(
+    template="将以下文本翻译成{target_lang}：\n{text}",
+    input_variables=["target_lang", "text"]  # 显式告诉别人模板有哪些变量
+)
+result2 = prompt2.invoke({"target_lang": "英文", "text": "今天天气真好"})
+print(result2)
+# 输出结果：text='将以下文本翻译成英文：\n今天天气真好'
+```
+
+若当某一个模板中某些变量的值**总是固定的**或**可以先确定的**，可以用 `partial` 机制先填好这些变量，返回一个"变量更少"的新模板。 partial可以让你提前填好那些固定的值，返回一个变量更少的新模板。相当于给模板设了默认参数。如下所示：
+
+```python
+from langchain_core.prompts import PromptTemplate
+# ============================================================
+# 场景：一个基础模板，在不同场景下预先填好部分变量
+# ============================================================
+base_prompt = PromptTemplate.from_template(
+    "你是{role}，请向{audience}解释：{concept}"
+)
+
+# ----- 方式一：.partial() 方法（更灵活，运行时动态决定固定值）-----
+# 提前填好 role 和 audience，返回的新模板只剩 1 个变量 concept
+explainer = base_prompt.partial(role="Python编程导师", audience="初学者")
+print(explainer.invoke({"concept": "递归函数"}))
+# 输出：text='你是Python编程导师，请向初学者解释：递归函数'
+
+# 还可以"分步 partial"——逐步缩小变量的范围
+step1 = base_prompt.partial(role="Python编程导师")
+step2 = step1.partial(audience="机器学习工程师")
+print(step2.invoke({"concept": "梯度下降"}))
+# 输出：text='你是Python编程导师，请向机器学习工程师解释：梯度下降'
+
+# ----- 方式二：partial_variables 构造函数参数（定义时直接写死）-----
+prompt_with_default = PromptTemplate(
+    template="请解释{concept}，使用{style}风格，语言为{lang}",
+    input_variables=["concept"],                        # 告诉调用者：你只需要传 concept
+    partial_variables={"style": "简单易懂", "lang": "中文"}  # style 和 lang 已经锁死
+)
+print(prompt_with_default.invoke({"concept": "闭包"}))
+# 输出：text='请解释闭包，使用简单易懂风格，语言为中文'
+```
+
+### 3.3 ChatPromptTemplate
+
+ChatPromptTemplate 是专门为对话场景设计的模板。它可以生成一个消息列表，每条消息都带有"是谁说的"的角色标签。 
+
+三种角色如下：
+
+| 角色标识   | 生成的 Message 对象类型 | 含义                                    | 举例                               |
+| :--------- | :---------------------- | :-------------------------------------- | :--------------------------------- |
+| `"system"` | `SystemMessage`         | 系统级指令，设定 AI 的"人设"和行为边界  | "你是一个有10年经验的Python工程师" |
+| `"human"`  | `HumanMessage`          | 用户说的话，代表使用者的输入            | "请解释什么是装饰器"               |
+| `"ai"`     | `AIMessage`             | AI 之前的回复，用于多轮对话中提供上下文 | "装饰器是一种..."                  |
+
+使用示例如下：
+
+```python
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
+
+# ============================================================
+# 用元组形式构建聊天模板（最推荐）
+# 每个元组 = (角色标识字符串, 内容模板字符串)
+# ============================================================
+chat_prompt = ChatPromptTemplate.from_messages([
+    ("system", "你是一个{role}，回答风格{style}。"),   # 第一条：系统设定
+    ("human", "请回答关于{topic}的问题"),               # 第二条：用户第一句话
+    ("human", "{question}")                             # 第三条：用户具体问题
+])
+
+# 调用：和 PromptTemplate 一样，传变量字典
+messages = chat_prompt.invoke({
+    "role": "资深Python工程师",
+    "style": "简洁直接",
+    "topic": "Python异步编程",
+    "question": "asyncio 和 threading 有什么区别？"
+})
+
+# 遍历输出，看看生成了什么
+for msg in messages.messages:
+    print(f"[{type(msg).__name__}] {msg.content}")
+
+chat_prompt2 = ChatPromptTemplate.from_messages([
+    SystemMessage(content="你是一个有用的AI助手。"),          # 纯固定 → Message 对象
+    HumanMessage(content="你好！"),                            # 纯固定 → Message 对象
+    AIMessage(content="你好！有什么可以帮你的？"),              # 纯固定 → Message 对象
+    ("human", "请用{lang}介绍一下{framework}。")              # 含变量 → 元组
+])
+
+messages2 = chat_prompt2.invoke({"lang": "中文", "framework": "LangChain"})
+for msg in messages2.messages:
+    print(f"[{type(msg).__name__}] {msg.content}")
+```
+
+**如果使用聊天模型（ChatOpenAI、ChatAnthropic），必须使用ChatPromptTemplate，因为这些模型的API接收的是消息数组而不是纯文本。**
+
+### 3.4 MessagesPlaceholder
+
+MessagesPlaceholder 是 ChatPromptTemplate 的一个特殊工具，它在模板中预留一个"插槽"，在运行时接收一个消息列表，并把它原样插入到那个位置。这个提示词模板主要是为了解决模型无法记住历史对话的问题。
+
+使用示例如下：
+
+```python
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+from langchain_core.messages import HumanMessage, AIMessage
+
+# ============================================================
+# 定义模板：系统消息 + 历史记录插槽 + 当前用户输入
+# ============================================================
+prompt = ChatPromptTemplate.from_messages([
+    ("system", "你是一个对话助手。"),
+    MessagesPlaceholder(variable_name="history"),   # ← 插槽！运行时会被替换成真实的历史消息
+    ("human", "{input}")
+])
+
+# ============================================================
+# 调用：传一个消息列表给 history
+# ============================================================
+messages = prompt.invoke({
+    "history": [
+        HumanMessage(content="什么是Python？"),
+        AIMessage(content="Python是一种解释型、通用的高级编程语言。"),
+        HumanMessage(content="它适合做什么？"),
+        AIMessage(content="Python适合Web开发、数据分析、AI/ML等领域。"),
+    ],
+    "input": "那我想学AI，应该从哪里开始？"
+})
+
+for msg in messages.messages:
+    prefix = "[SYS]" if type(msg).__name__ == "SystemMessage" else \
+             "[HUM]" if type(msg).__name__ == "HumanMessage" else \
+             "[AI ]" if type(msg).__name__ == "AIMessage" else "  "
+    print(f"{prefix} [{type(msg).__name__}] {msg.content}")
+```
+
+需要注意的是：**history必须是消息对象Message的列表，如果当前没有历史记录，可以传空列表[]，不能传None或者不传**。
+
+除此之外，也有如下的写法：
+
+```python
+# 简写形式：("placeholder", "{变量名}") 等同于 MessagesPlaceholder(variable_name="变量名")
+prompt = ChatPromptTemplate.from_messages([
+    ("system", "你是AI助手"),
+    ("placeholder", "{history}"),    # ← 等同于 MessagesPlaceholder(variable_name="history")
+    ("human", "{input}")
+])
+```
+
+### 3.5 FewShotPromptTemplate(少样本模板) 
+
+FewShotPromptTemplate 是一种"带示例"的模板。它不仅包含 Prompt 指令，还会自动把事先准备好的示例（输入→输出的范例）拼接到 Prompt 里，它主要是将多个东西拼成一条完整的Prompt，主要包含prefix、examples和suffix。
+
+```text
+[prefix]    ← 引导语："以下是一些同义词转换的例子："
+[示例1]     ← 输入: 高兴\n输出: 开心
+[示例2]     ← 输入: 难过\n输出: 悲伤
+[示例3]     ← 输入: 生气\n输出: 愤怒
+[suffix]    ← 实际问题：\n输入: 兴奋\n      输出:
+```
+使用的示例如下：
+
+```python
+from langchain_core.prompts import FewShotPromptTemplate, PromptTemplate
+
+# ---------- Step 1: 准备示例数据 ----------
+# 每个示例是一个字典，key 可以自定义（但要和 example_prompt 里的变量名对应）
+examples = [
+    {"input": "高兴", "output": "开心"},
+    {"input": "难过", "output": "悲伤"},
+    {"input": "生气", "output": "愤怒"},
+    {"input": "美丽", "output": "漂亮"},
+]
+
+# ---------- Step 2: 定义"单条示例的格式" ----------
+# 控制每条示例以什么格式展现在 Prompt 中
+example_formatter = PromptTemplate(
+    template="输入: {input}\n输出: {output}",
+    input_variables=["input", "output"]
+)
+
+# ---------- Step 3: 创建少样本模板 ----------
+few_shot_prompt = FewShotPromptTemplate(
+    examples=examples,                          # 示例列表
+    example_prompt=example_formatter,            # 单条示例怎么格式化
+    prefix="以下是一些同义词转换的例子：",        # 示例前面的引导文字
+    suffix="\n输入: {input}\n输出:",             # 示例后面的实际问题模板
+    input_variables=["input"]                    # suffix 中出现的变量
+)
+
+# ---------- Step 4: 生成完整 Prompt 并查看 ----------
+full_prompt = few_shot_prompt.invoke({"input": "兴奋"})
+print(full_prompt.to_string())
+```
+
+### 3.6 面试题
+
+1.PromptTemplate 和 ChatPromptTemplate 的区别是什么？ 
+
+`answer`（ ==要说到具体的场景==）: 
+
+​	**PromptTemplate** 生成的是一个**纯文本字符串**，一般用于单轮的文本生成、翻译、摘要、分类这类不需要区分对话角色的场景。**ChatPromptTemplate** 生成的是一个**带角色的消息列表**，每条消息都会标明角色，比如 `system`（系统指令）、`human`（用户输入）或 `ai`（模型回复）。在实际开发里，如果我们调用的是现代的**聊天模型**（比如 `ChatOpenAI`、`ChatAnthropic`），**必须使用 ChatPromptTemplate**，因为这些模型的底层 API 接收的是消息数组，而不是一段纯文本。
+
+2.partial() 和 partial_variables 有什么区别？ 
+
+`answer`（ ==要说到具体的场景==）: 
+
+​	**partial_variables** 是在**定义模板时**通过构造函数直接传入固定值，适合用来绑定**团队约定的常量**（比如全局统一用中文回答），别人一看模板定义就知道默认值是什么。**partial()** 是在模板创建好之后，在**运行时**调用方法传入部分变量，并返回一个变量更少的新模板。它适合值在运行时才能确定的场景（比如从**配置文件或环境变量**里读取），也方便基于同一个基础模板派生出多个不同版本。
+
+3.MessagesPlaceholder 的 variable_name 参数有什么作用？ 
+
+`answer`（ ==要说到具体的场景==）: 
+
+​	`variable_name` 的核心作用是**做‘键名映射’——指定在调用 .invoke() 时，输入字典里哪个 key 对应的值会被插入到这个对话历史插槽里**。比如我在模板里写了 MessagesPlaceholder(variable_name="history")，调用时就必须传入 {"history": [...]}。这里还有一个必须注意的细节：**传入的值必须是一个消息列表（Message 对象组成的 list）**。如果当前还没有历史对话，也要传一个**空列表 []**，不能传 None，也不能漏传。
