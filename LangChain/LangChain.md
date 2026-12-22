@@ -372,3 +372,79 @@ print(full_prompt.to_string())
 
 `answer`（ ==要说到具体的场景==）: 
 	**variable_name** 的核心作用是**做”键名映射“——指定在调用 .invoke() 时，输入字典里哪个 key 对应的值会被插入到这个对话历史插槽里**。比如我在模板里写了 MessagesPlaceholder(variable_name="history")，调用时就必须传入 {"history": [...]}。这里还有一个必须注意的细节：**传入的值必须是一个消息列表（Message 对象组成的 list）**。如果当前还没有历史对话，也要传一个**空列表 []**，不能传 None，也不能漏传。
+
+## 4. 输出解释器
+
+### 4.1 为什么需要
+
+​	在实际开发过程中，需要计算机读懂一段文字，因此需要将相关自然语言转换成结构化数据，输出解释器就负责把大模型吐出来的自然语言文本，转换成 Python 中可以直接使用的结构化数据（字典、对象、列表等）。
+
+### 4.2 JsonOutputPraser
+
+JsonOutputPraser通过Pydantic 结构定义目标格式 → 自动生成"格式说明文字" → 把这段文字注入 System Prompt → 引导模型按格式输出 JSON → 解析 JSON 字符串为 Python 字典。工作流程如下：
+
+```mermaid
+graph TD
+    A["定义 Pydantic 类（描述你想要什么字段）"] --> B["创建 JsonOutputParser（传入你的 Pydantic 类）"]
+    B --> C["parser.get_format_instructions() → 生成格式说明文字"]
+    C --> D["把格式说明放进 System Prompt → 发给 LLM → LLM 按要求输出 JSON 文本"]
+    D --> E["parser.invoke(LLM的返回) → 把 JSON 文本解析成 Python dict"]
+```
+
+使用示例如下:
+
+```python
+import os
+from pathlib import Path
+from dotenv import load_dotenv
+load_dotenv(Path(__file__).resolve().parent / ".env")
+
+from langchain_openai import ChatOpenAI
+from langchain_core.output_parsers import JsonOutputParser
+from pydantic import BaseModel, Field
+
+# ---------- Step 1: 用 Pydantic 定义你想要的输出结构 ----------
+class PrimeInfo(BaseModel):
+    prime: list[int] = Field(description="素数列表")
+    count: list[int] = Field(description="每个素数对应的「小于它的素数个数」")
+
+# ---------- Step 2: 创建解析器 ----------
+json_parser = JsonOutputParser(pydantic_object=PrimeInfo)
+
+# ---------- Step 3: 获取格式说明文字（这是自动生成的！）----------
+format_instructions = json_parser.get_format_instructions()
+print("======= 模型看到的格式说明 =======")
+print(format_instructions)
+# 这段文字大概是："输出一个JSON，格式为 {"prime": [...], "count": [...]}"
+print("==================================\n")
+
+# ---------- Step 4: 把格式说明放进 System Prompt 发给 LLM ----------
+llm = ChatOpenAI(
+    model=os.environ["OPENAI_MODEL"],
+    temperature=0.0,                              # temperature=0 使输出更确定
+    base_url=os.getenv("OPENAI_BASE_URL") or None,
+    api_key=os.environ["OPENAI_API_KEY"],
+)
+
+response = llm.invoke([
+    ("system", format_instructions),              # ← 格式说明就是 System Prompt！
+    ("human", "任意生成5个 1000~100000 之间的素数，并标出每个素数前面有多少个素数。")
+])
+
+print("======= 模型原始输出（一段 JSON 文本）=======")
+print(response.content)
+print()
+
+# ---------- Step 5: 解析 JSON 文本 → Python dict ----------
+parsed = json_parser.invoke(response)
+print(f"解析后的 Python 类型: {type(parsed)}")  # <class 'dict'>
+print(f"解析后的数据: {parsed}")
+# 现在 parsed 是一个字典，用 parsed["prime"][0] 就能取到第一个素数
+```
+
+同时，也可以设置 partial 参数：
+
+- partial=True（宽松模式）：用于流式输出场景。模型一边生成，你一边解析还没写完的 JSON。如果某段不完整，返回 None，不报错。
+- partial=False（默认/严格模式）：用于最终结果场景。要求 JSON 必须完整合法，否则抛出 OutputParserException。
+
+ JsonOutputParser 也存在局限性：它依赖模型"听懂"格式说明。如果模型太小或 prompt 写得太弱，可能输出不合法的 JSON（缺括号、多了文字等），导致解析失败。
