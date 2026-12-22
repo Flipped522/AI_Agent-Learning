@@ -371,5 +371,4 @@ print(full_prompt.to_string())
 3.MessagesPlaceholder 的 variable_name 参数有什么作用？ 
 
 `answer`（ ==要说到具体的场景==）: 
-
-​	`variable_name` 的核心作用是**做‘键名映射’——指定在调用 .invoke() 时，输入字典里哪个 key 对应的值会被插入到这个对话历史插槽里**。比如我在模板里写了 MessagesPlaceholder(variable_name="history")，调用时就必须传入 {"history": [...]}。这里还有一个必须注意的细节：**传入的值必须是一个消息列表（Message 对象组成的 list）**。如果当前还没有历史对话，也要传一个**空列表 []**，不能传 None，也不能漏传。
+	**variable_name** 的核心作用是**做”键名映射“——指定在调用 .invoke() 时，输入字典里哪个 key 对应的值会被插入到这个对话历史插槽里**。比如我在模板里写了 MessagesPlaceholder(variable_name="history")，调用时就必须传入 {"history": [...]}。这里还有一个必须注意的细节：**传入的值必须是一个消息列表（Message 对象组成的 list）**。如果当前还没有历史对话，也要传一个**空列表 []**，不能传 None，也不能漏传。
