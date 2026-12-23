@@ -513,9 +513,9 @@ print(f"简介: {result.one_sentence_summary}")
 
 它最重要的优势就是出现厂商切换时，后面的 with_structured_output 调用方式一行都不用改。
 
-## 4.4 PydanticOutputParser
+### 4.4 PydanticOutputParser
 
-### 4.4.1 Pydantic
+#### 4.4.1 Pydantic
 
 Pydantic 是 Python 中最流行的数据验证库。它让你用 Python 的类型注解（如 name: str、age: int）来定义一个"数据模具"（Model），然后用这个模具来确保数据格式正确。
 
@@ -564,7 +564,7 @@ print(f"自动转换后的 age 类型: {type(user2.age)}")  # <class 'int'>
 # User(name="赵六", age=25, email="no-at-sign")   # ValidationError: 邮箱格式不正确
 ```
 
-### 4.4.2 PydanticOutputRarser
+#### 4.4.2 PydanticOutputRarser
 
 PydanticOutputParser 是 JsonOutputParser 的升级版。它同样通过 Prompt 引导模型输出 JSON 文本，但解析时不只是转成字典，而是执行完整的 Pydantic 校验过程——类型转换 + 约束检查 + 自定义校验器——返回一个真正的 Pydantic 对象。它与JsonOutputParser最大的区别是：JsonOutputParser返回的是dict；PydanticOutputParser返回的是BaseModel 实例（带 @field_validator 校验）。
 
@@ -628,7 +628,7 @@ print(f"推荐: {'是' if result.recommended else '否'}")
 
 
 
-## 4.5 StrOutputParser解析器
+### 4.5 StrOutputParser解析器
 
 StrOutputParser 做的事情就是接收一个 AIMessage 对象，提取其中的 content 属性（纯文本），返回一个字符串。它是 LCEL 链中最常用的解析器，大多数应用场景下，你只需要模型返回的文本内容，不需要多余的消息对象。使用示例如下：
 
@@ -645,7 +645,7 @@ print(result)         # 输出: 这是一条AI回复。
 print(type(result))   # 输出: <class 'str'>
 ```
 
-## 4.6 自定义输出解释器
+### 4.6 自定义输出解释器
 
 虽然LangChain 内置的解析器覆盖了大部分的场景。但万一你需要特殊格式（比如模型输出是竖线 | 分隔的值、或者 Markdown 表格），你可以继承 BaseOutputParser 自己写一个。自定义输出解释器的使用示例如下：
 
@@ -673,7 +673,7 @@ print(result)         # ['苹果', '香蕉', '橘子', '西瓜']
 print(type(result))   # <class 'list'>
 ```
 
-## 4.7 解析器的选择
+### 4.7 解析器的选择
 
 面对不同的业务需求，不必把所有解析器都试一遍，直接按实际场景对号入座即可：
 
@@ -688,3 +688,82 @@ print(type(result))   # <class 'list'>
 `answer`：
 
 ​	实现机制不同，JsonOutputParser是在Prompt里面写“请输出JSON”，依赖于模型的听话程度，模型不听话就解析失败。with_structured_output是直接调API的原生结构化输出参数，由api的引擎保证格式正确。==**JsonOutputParser是请求，with_structured_output是命令。**==
+
+
+
+## 5. LCEL链式调用
+
+之前介绍过提示词模板、大模型、输出解析器。但零件不能散着用，你需要把它们组装成一个完整的工作管道。每多一个步骤就多一行代码，而且类型转换、错误处理都得自己管。LCEL 就是为了解决这些问题而生的。
+
+### 5.1 相关概念
+
+在LCEL中，有几个核心概念，如下所示：
+
+> Runnable（可执行单元）：所有能"被调用"的东西——Prompt 模板、LLM、解析器、甚至整条链——都是一个 Runnable。每个 Runnable 都提供相同的一组方法：.invoke() 单次调用、.batch() 批量处理、.stream() 流式输出。
+>
+> LCEL：一种声明式语言，用管道符 | 把多个 Runnable 连起来。A | B 的意思是：先执行 A，把 A 的输出作为 B 的输入。                                                
+>
+> Chain（链）：多个 Runnable 用 | 串起来之后的结果。链本身也是一个 Runnable——这意味着链可以继续拼接、可以像普通组件一样被 .invoke() 调用。
+
+相关执行过程如下所示：
+
+```mermaid
+graph LR
+    subgraph Runnable["每一步都是 Runnable，统一用 .invoke() 调用"]
+        direction LR
+        A["用户输入"] --> B["Prompt模板"]
+        B -->|".invoke()"| C["LLM调用"]
+        C -->|".invoke()"| D["输出解析"]
+        D -->|".invoke()"| E["最终结果"]
+    end
+```
+
+### 5.2 Runnable
+
+三种完全不同的组件，用完全相同的 .invoke() 来调用。如下所示：
+
+```python
+import os
+from pathlib import Path
+from dotenv import load_dotenv
+load_dotenv(Path(__file__).resolve().parent / ".env")
+
+from langchain_core.prompts import PromptTemplate
+from langchain_openai import ChatOpenAI
+from langchain_core.output_parsers import StrOutputParser
+
+# ============================================================
+# 三个不同组件，都支持 .invoke()
+# ============================================================
+
+# ① Prompt 模板是 Runnable —— .invoke(变量字典) → PromptValue
+prompt = PromptTemplate.from_template("讲一个关于{topic}的笑话")
+prompt_result = prompt.invoke({"topic": "程序员"})
+print(f"Prompt 是 Runnable，输出类型: {type(prompt_result).__name__}")  # PromptValue
+
+# ② LLM 是 Runnable —— .invoke(字符串) → AIMessage
+llm = ChatOpenAI(
+    model=os.environ["OPENAI_MODEL"],
+    api_key=os.environ["OPENAI_API_KEY"],
+    base_url=os.getenv("OPENAI_BASE_URL") or None,
+)
+llm_result = llm.invoke("你好，请用一句话介绍你自己。")
+print(f"LLM 是 Runnable，输出类型: {type(llm_result).__name__}")       # AIMessage
+
+# ③ 解析器是 Runnable —— .invoke(AIMessage) → str
+parser = StrOutputParser()
+parser_result = parser.invoke(llm_result)
+print(f"Parser 是 Runnable，输出类型: {type(parser_result).__name__}") # str
+```
+
+除了invoker以外，Runnable 接口提供其它的方法集：
+
+>**`invoke(input)`（同步调用）**：给定输入，等待输出，返回结果。使用场景：普通请求。
+>
+>**`batch(inputs)`（批量调用）**：传入一个输入列表，并发处理，返回结果列表。使用场景：同时翻译 100 句话。
+>
+>**`stream(input)`（流式调用）**：一个 token 一个 token 地返回，打字机效果。使用场景：聊天界面实时显示。
+>
+>**`ainvoke(input)`（异步调用）**：和 `invoke` 一样，但不阻塞线程。使用场景：异步 Web 框架（FastAPI）。
+>
+>**`abatch(inputs)`（异步批量）**：`batch` 的异步版本。使用场景：高并发后端。
