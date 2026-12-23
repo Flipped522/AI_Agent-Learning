@@ -1,5 +1,7 @@
 # LangChain
 
+[TOC]
+
 ## 1. 框架的必要性
 
 LangChain 是用于开发大语言模型应用的开源框架。它把访问模型、组织提示词、处理结果和连接步骤等工作抽象为可复用组件。 
@@ -510,3 +512,179 @@ print(f"简介: {result.one_sentence_summary}")
 使用 DeepSeek 的 OpenAI 兼容接口，它的原生结构化输出（json_schema）暂不可用，调用时要显式指定 method="function_calling"；OpenAI 官方接口可以省略该参数。
 
 它最重要的优势就是出现厂商切换时，后面的 with_structured_output 调用方式一行都不用改。
+
+## 4.4 PydanticOutputParser
+
+### 4.4.1 Pydantic
+
+Pydantic 是 Python 中最流行的数据验证库。它让你用 Python 的类型注解（如 name: str、age: int）来定义一个"数据模具"（Model），然后用这个模具来确保数据格式正确。
+
+为什么 LangChain 要依赖 Pydantic？ 因为要告诉大模型"请按这个格式输出"，而"这个格式"需要用一种结构化的方式描述。Pydantic 是 Python 生态里描述数据结构最自然的方式，而且它生成的 JSON Schema 能被 API 直接使用。
+
+Pydantic的特点如下：
+
+>- **类型校验**：传入的类型必须和声明的类型匹配（如 `name: str` → 传 `123` 会报错）
+>- **自动转换**：能合理转换的类型自动处理（如 `age: int` → 传 `"30"` 自动转 `int`）
+>- **约束条件**：`Field()` 里可以加范围、正则等约束（如 `Field(ge=1, le=10)` 限制 1~10）
+>- **自定义校验**：`@field_validator` 写任意校验逻辑（如检查邮箱是否有 `@`）
+>- **JSON Schema**：自动生成 JSON Schema 供 API 使用（如 `User.model_json_schema()`）
+
+以下是一个Pydantic的使用示例：
+
+```python
+from pydantic import BaseModel, Field, field_validator
+
+# 定义一个"数据模具"——继承 BaseModel
+class User(BaseModel):
+    name: str                                  # name 必须是字符串
+    age: int = Field(ge=0, le=150)             # age 必须是整数，ge=大于等于, le=小于等于
+    email: str                                 # email 必须是字符串
+
+    # 自定义校验器：对 email 字段做额外检查
+    @field_validator("email")
+    @classmethod
+    def email_must_contain_at(cls, v):
+        """检查 email 里必须包含 @ 符号"""
+        if "@" not in v:
+            raise ValueError("邮箱格式不正确：缺少 @ 符号")
+        return v  # 校验通过后必须返回原值（或处理后的值）
+
+# ========== 测试：正常创建 ==========
+user = User(name="张三", age=25, email="zhangsan@example.com")
+print(f"用户: {user.name}, 年龄: {user.age}, 邮箱: {user.email}")
+
+# ========== 测试：自动类型转换 ==========
+user2 = User(name="李四", age="30", email="lisi@test.com")
+# age 传了字符串 "30"，Pydantic 自动转成了整数 30
+print(f"自动转换后的 age 类型: {type(user2.age)}")  # <class 'int'>
+
+# ========== 测试：校验不通过 ==========
+# 下面两行分别取消注释会报错：
+# User(name="王五", age=-1, email="test.com")    # ValidationError: age < 0
+# User(name="赵六", age=25, email="no-at-sign")   # ValidationError: 邮箱格式不正确
+```
+
+### 4.4.2 PydanticOutputRarser
+
+PydanticOutputParser 是 JsonOutputParser 的升级版。它同样通过 Prompt 引导模型输出 JSON 文本，但解析时不只是转成字典，而是执行完整的 Pydantic 校验过程——类型转换 + 约束检查 + 自定义校验器——返回一个真正的 Pydantic 对象。它与JsonOutputParser最大的区别是：JsonOutputParser返回的是dict；PydanticOutputParser返回的是BaseModel 实例（带 @field_validator 校验）。
+
+PydanticOutputRarser使用示例如下：
+
+```python
+import os
+from pathlib import Path
+from dotenv import load_dotenv
+load_dotenv(Path(__file__).resolve().parent / ".env")
+
+from langchain_core.output_parsers import PydanticOutputParser
+from langchain_core.messages import SystemMessage, HumanMessage
+from langchain_openai import ChatOpenAI
+from pydantic import BaseModel, Field, field_validator
+
+# ---------- Step 1: 定义带校验规则的输出结构 ----------
+class MovieReview(BaseModel):
+    """电影评论——这个 docstring 也会被放进格式说明里"""
+    title: str = Field(description="电影标题")
+    rating: int = Field(description="评分，1~10之间的整数", ge=1, le=10)
+    summary: str = Field(description="一句话剧情概括")
+    recommended: bool = Field(description="是否推荐观看")
+
+    @field_validator("rating")
+    @classmethod
+    def rating_must_be_reasonable(cls, v):
+        """自定义规则：评分必须在 1~10 范围内"""
+        if not 1 <= v <= 10:
+            raise ValueError("评分必须在 1~10 之间")
+        return v
+
+# ---------- Step 2: 创建解析器并构建 Prompt ----------
+llm = ChatOpenAI(
+    model=os.environ["OPENAI_MODEL"],
+    temperature=0.0,
+    base_url=os.getenv("OPENAI_BASE_URL") or None,
+    api_key=os.environ["OPENAI_API_KEY"],
+)
+
+parser = PydanticOutputParser(pydantic_object=MovieReview)
+
+# 注意：parser.get_format_instructions() 会自动生成格式说明
+# 把它放进 System Prompt 里，告诉模型"请按这个格式输出"
+messages = [
+    SystemMessage(content=parser.get_format_instructions()),
+    HumanMessage(content="请评价电影《肖申克的救赎》")
+]
+
+# ---------- Step 3: 调用 LLM 并解析 ----------
+response = llm.invoke(messages)      # 先获取模型回复
+result = parser.invoke(response)     # 再解析 + Pydantic 校验
+
+print(f"返回类型: {type(result)}")                  # <class 'MovieReview'>
+print(f"片名: {result.title}")
+print(f"评分: {result.rating}/10")
+print(f"简介: {result.summary}")
+print(f"推荐: {'是' if result.recommended else '否'}")
+# 如果评分不在 1~10 范围，Pydantic 会直接抛异常，保证数据质量
+```
+
+
+
+## 4.5 StrOutputParser解析器
+
+StrOutputParser 做的事情就是接收一个 AIMessage 对象，提取其中的 content 属性（纯文本），返回一个字符串。它是 LCEL 链中最常用的解析器，大多数应用场景下，你只需要模型返回的文本内容，不需要多余的消息对象。使用示例如下：
+
+```python
+from langchain_core.output_parsers import StrOutputParser
+from langchain_core.messages import AIMessage
+
+parser = StrOutputParser()
+
+# 单独使用：传入 AIMessage，返回纯字符串
+msg = AIMessage(content="这是一条AI回复。")
+result = parser.invoke(msg)
+print(result)         # 输出: 这是一条AI回复。
+print(type(result))   # 输出: <class 'str'>
+```
+
+## 4.6 自定义输出解释器
+
+虽然LangChain 内置的解析器覆盖了大部分的场景。但万一你需要特殊格式（比如模型输出是竖线 | 分隔的值、或者 Markdown 表格），你可以继承 BaseOutputParser 自己写一个。自定义输出解释器的使用示例如下：
+
+```python
+from langchain_core.output_parsers import BaseOutputParser
+from typing import List
+
+class CommaSeparatedListParser(BaseOutputParser[List[str]]):
+    """
+    自定义解析器：将逗号分隔的文本 → Python 字符串列表。
+
+    举例：
+        输入: "苹果, 香蕉, 橘子, 西瓜"
+        输出: ['苹果', '香蕉', '橘子', '西瓜']
+    """
+
+    def parse(self, text: str) -> List[str]:
+        """核心方法：你必须实现这个方法，定义如何把文本转为数据结构"""
+        return [item.strip() for item in text.strip().split(",")]
+
+# 使用
+parser = CommaSeparatedListParser()
+result = parser.parse("苹果, 香蕉, 橘子, 西瓜")
+print(result)         # ['苹果', '香蕉', '橘子', '西瓜']
+print(type(result))   # <class 'list'>
+```
+
+## 4.7 解析器的选择
+
+面对不同的业务需求，不必把所有解析器都试一遍，直接按实际场景对号入座即可：
+
+- **生产级应用，需要稳定可靠的结构化输出**：选 `with_structured_output()` — API 层面 100% 保证格式，不怕模型不听话
+- **想兼容多种模型（含本地小模型）**：选 `JsonOutputParser` — 不需要厂商特殊支持，纯 Prompt 约束
+- **输出需要复杂校验（范围、格式、业务规则）**：选 `PydanticOutputParser` — Pydantic 内置校验 + 自定义 `@field_validator`
+- **只需要模型的文本回复，不关心结构**：选 `StrOutputParser` — 最简单，一行搞定
+- **内置的都满足不了，要自定义格式**：选继承 `BaseOutputParser` — 完全自主，想怎么解析就怎么解析
+
+面试题：with_structured_output 跟JsonOutputParser的本质区别？
+
+`answer`：
+
+​	实现机制不同，JsonOutputParser是在Prompt里面写“请输出JSON”，依赖于模型的听话程度，模型不听话就解析失败。with_structured_output是直接调API的原生结构化输出参数，由api的引擎保证格式正确。==**JsonOutputParser是请求，with_structured_output是命令。**==
