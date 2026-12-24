@@ -942,3 +942,121 @@ RunnableLambda 是一个通用的函数包装器。任何 Python 函数——只
 ### 5.9 三种调用方式
 
 常用的调用方式有三种：invoke、batch和stream，单次请求用 invoke，批量数据用 batch，需要实时反馈（聊天界面）用 stream。
+
+### 5.10 运行时切换参数
+
+有时候你需要同一个链在不同场景下有不同的行为。这个时候可以用 configurable_fields 运行时动态指定参数，同一个链，多种行为。运行时切换参数最大的意义就是**可以让一条链有多种行为**，使用如下：
+
+```python
+import os
+from pathlib import Path
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_openai import ChatOpenAI
+from langchain_core.output_parsers import StrOutputParser
+from langchain_core.runnables import ConfigurableField
+from dotenv import load_dotenv
+load_dotenv(Path(__file__).resolve().parent / ".env")
+#configurable_fields 运行时动态指定参数，同一个链，多种行为。
+
+# temperature 声明为"可配置字段"
+llm = ChatOpenAI(
+    model=os.environ["OPENAI_MODEL"],
+    temperature=0,
+    api_key=os.environ["OPENAI_API_KEY"],
+    base_url=os.getenv("OPENAI_BASE_URL") or None,
+    ).configurable_fields(
+    temperature=ConfigurableField(
+        id="temperature",
+        name="LLM Temperature",
+        description="控制输出创造力 (0=精确保守, 1=天马行空)",
+    )
+)
+prompt = ChatPromptTemplate.from_template("写一首关于{topic}的短诗。")
+chain = prompt | llm | StrOutputParser()
+
+# 同一个链，不同的 temperature，输出风格完全不同
+print("=== temperature=0.1（保守精确）===")
+print(chain.invoke(
+    {"topic": "春天"},
+    config={"configurable": {"temperature": 0.1}}   # ← 运行时指定
+))
+
+print("\n=== temperature=0.9（创意奔放）===")
+print(chain.invoke(
+    {"topic": "春天"},
+    config={"configurable": {"temperature": 0.9}}   # ← 运行时指定
+))
+```
+
+### 5.11 多轮对话
+
+多轮对话解决的是LLM没有记忆的问题，解决方式为每次发 Prompt 的时候，把前面所有的聊天记录也一起塞进去。整体流程如下：
+
+```mermaid
+graph TD
+    A["用户说一句话"] --> B["从存储中取出之前的对话历史（以 session_id 为 key）"]
+    B --> C["把 [历史消息列表] + [当前用户消息] 拼成完整 Prompt"]
+    C --> D["发给 LLM → 拿到回复"]
+    D --> E["把 [当前用户消息, LLM回复] 追加到存储中，供下次使用"]
+```
+
+一个简单的多轮对话Demo如下所示：
+
+```python
+import os
+from pathlib import Path
+from dotenv import load_dotenv
+load_dotenv(Path(__file__).resolve().parent / ".env")
+
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+from langchain_core.messages import HumanMessage, AIMessage
+from langchain_openai import ChatOpenAI
+
+# ===== 1. 创建会话存储器（生产环境请用 Redis 或数据库）=====
+# 每个 session_id 对应一个独立的消息列表
+session_store = {}
+
+def get_history(session_id: str) -> list:
+    """根据 session_id 获取（或创建）该用户的对话历史"""
+    if session_id not in session_store:
+        session_store[session_id] = []
+    return session_store[session_id]
+
+# ===== 2. 创建 Prompt 模板（注意 MessagesPlaceholder）=====
+prompt = ChatPromptTemplate.from_messages([
+    ("system", "你是一个友好的对话助手，用中文回答。"),
+    MessagesPlaceholder(variable_name="history"),   # ← 历史消息会被插入到这里
+    ("human", "{input}")                            # ← 用户的当前输入
+])
+
+# ===== 3. 创建基础链 =====
+llm = ChatOpenAI(
+    model=os.environ["OPENAI_MODEL"],
+    temperature=0.7,
+    base_url=os.getenv("OPENAI_BASE_URL") or None,
+    api_key=os.environ["OPENAI_API_KEY"],
+)
+chain = prompt | llm
+
+# ===== 4. 每次调用：取出历史 → 调用模型 → 追加本轮消息 =====
+def chat(session_id: str, text: str):
+    history = get_history(session_id)
+    reply = chain.invoke({"history": history, "input": text})
+    history.append(HumanMessage(content=text))
+    history.append(AIMessage(content=reply.content))
+    return reply
+
+SESSION_ID = "user-001"  # 模拟一个用户的会话 ID
+
+print("=== 第一轮 ===")
+r1 = chat(SESSION_ID, "你好，我叫小明，我是一名Python程序员。")
+print(f"AI: {r1.content}")
+
+print("\n=== 第二轮（AI 能否记住我的名字和职业？）===")
+r2 = chat(SESSION_ID, "我之前说我叫什么名字？我是做什么的？")
+print(f"AI: {r2.content}")
+# 预期：AI 能答出"小明"和"Python程序员"，因为它看到了第一轮的历史
+
+print("\n=== 第三轮（基于历史继续提问）===")
+r3 = chat(SESSION_ID, "帮我推荐3个适合Python程序员学习的进阶方向。")
+print(f"AI: {r3.content}")
