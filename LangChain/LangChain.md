@@ -756,7 +756,7 @@ parser_result = parser.invoke(llm_result)
 print(f"Parser 是 Runnable，输出类型: {type(parser_result).__name__}") # str
 ```
 
-除了invoker以外，Runnable 接口提供其它的方法集：
+除了invoke，Runnable 接口提供其它的方法集：
 
 >**`invoke(input)`（同步调用）**：给定输入，等待输出，返回结果。使用场景：普通请求。
 >
@@ -767,3 +767,178 @@ print(f"Parser 是 Runnable，输出类型: {type(parser_result).__name__}") # s
 >**`ainvoke(input)`（异步调用）**：和 `invoke` 一样，但不阻塞线程。使用场景：异步 Web 框架（FastAPI）。
 >
 >**`abatch(inputs)`（异步批量）**：`batch` 的异步版本。使用场景：高并发后端。
+
+### 5.3 LCEL基础语法
+
+LCEL核心语法为“|”，A | B 表示"先执行 A，把 A 的输出传给 B"。使用如下所示：
+
+```python
+import os
+from pathlib import Path
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_openai import ChatOpenAI
+from langchain_core.output_parsers import StrOutputParser
+from dotenv import load_dotenv
+load_dotenv(Path(__file__).resolve().parent / ".env")
+
+# ============================================================
+# 两组件链：prompt | llm（输出类型是 AIMessage）
+# ============================================================
+prompt = ChatPromptTemplate.from_template("请用{tone}的语气回答：{question}")
+llm = ChatOpenAI(
+    model=os.environ["OPENAI_MODEL"],
+    temperature=0.7,
+    api_key=os.environ["OPENAI_API_KEY"],
+    base_url=os.getenv("OPENAI_BASE_URL") or None,
+)
+
+chain_2 = prompt | llm  #先执行左边的东西，把左边东西的输出，自动传给右边东西作为输入
+result = chain_2.invoke({"tone": "幽默", "question": "电脑为什么卡了？"})
+print(f"两组件链输出类型: {type(result).__name__}")   # AIMessage
+print(f"两组件链输出内容: {result.content}\n")
+
+# ============================================================
+# 三组件链：prompt | llm | parser（输出类型是 str）
+# ============================================================
+parser = StrOutputParser()
+chain_3 = prompt | llm | parser
+
+result2 = chain_3.invoke({"tone": "严肃", "question": "什么是递归？"})
+print(f"三组件链输出类型: {type(result2).__name__}")   # str
+print(f"三组件链输出内容: {result2}")
+```
+
+整个的执行过程如下所示：
+
+```mermaid
+graph TD
+    A["chain.invoke({'tone':'幽默', 'question':'电脑为什么卡了？'})"] -->|"第一步：调用 prompt.invoke(变量字典)"| B["prompt.invoke(...) → PromptValue（格式化好的 Prompt）"]
+    B -->|"第二步：把 PromptValue 传给 llm.invoke()"| C["llm.invoke(prompt_value) → AIMessage（模型的回复）"]
+    C -->|"第三步：把 AIMessage 传给 parser.invoke()"| D["parser.invoke(ai_message) → str（纯文本字符串）"]
+```
+
+### 5.5 RunnableSequence顺序流水线
+
+RunnableSequence 是 | 操作符的底层实现。当你写 A | B | C 时，LangChain 在内部就是创建一个 RunnableSequence 对象，把 A、B、C 按顺序串起来。
+
+普通的函数也可以被放进链中，RunnableLambda可以将把普通 Python 函数变成 Runnable，它是一个包装器，它能把任何普通 Python 函数（有输入、有输出）包装成一个 Runnable。包装之后的函数就可以放进 | 链里和其他组件一起用了。
+
+如下所示：
+
+```python
+from langchain_core.runnables import RunnableLambda
+#包管理器，把普通函数变成Runnable
+# ---------- 三个普通 Python 函数 ----------
+def to_uppercase(text: str) -> str:
+    """第一步：转大写"""
+    return text.upper()
+
+def add_emoji(text: str) -> str:
+    """第二步：加装饰"""
+    return f"🎉 {text} 🎉"
+
+def add_prefix(text: str) -> str:
+    """第三步：加前缀"""
+    return f"【结果】{text}"
+
+# ---------- 包装成 Runnable，用 | 串起来 ----------
+chain = (
+    RunnableLambda(to_uppercase)      # ← 普通函数被包装成了 Runnable
+    | RunnableLambda(add_emoji)
+    | RunnableLambda(add_prefix)
+)
+
+result = chain.invoke("hello langchain")
+print(result)
+# 输出：【结果】🎉 HELLO LANGCHAIN 🎉
+```
+
+包装成Runnable，又如下好处：
+
+> 第一，包成 Runnable 之后，这条链可以用 `.batch()` 一次性处理 100 个输入。直接调函数你得写 for 循环。
+>
+> 第二，包成 Runnable 之后，它可以和 LLM 链无缝拼在一起。
+
+### 5.6 RunnableParallel并行分叉
+
+RunnableParallel 可以把同一个输入同时发送给多个 Runnable，等全部完成后，把结果按 key 合并成一个字典返回。如果需要对同一个输入做多种不同的处理。可以用并行分叉。**有数据依赖就用串行，没有数据依赖用并行。**
+
+并行分叉过程如下：
+
+```mermaid
+graph TD
+    Input["同一个输入"]
+    
+    subgraph Parallel["四个分支并发执行，互不阻塞"]
+        direction LR
+        A["分支A"]
+        B["分支B"]
+        C["分支C"]
+        D["分支D"]
+    end
+    
+    Output["合并为一个字典 {&quot;a&quot;: 结果A, &quot;b&quot;: 结果B, ...}"]
+    
+    Input --> A & B & C & D
+    A & B & C & D --> Output
+```
+
+使用示例如下：
+
+```python
+from langchain_core.runnables import RunnableLambda, RunnableParallel
+#记住：有数据依赖就串行（`|`），没有数据依赖就并行
+# ============================================================
+# 四个分支，同一个输入，同时执行，结果合并
+# ============================================================
+parallel_chain = RunnableParallel({
+    "char_count": RunnableLambda(lambda text: len(text)),           # 分支1: 算字符数
+    "uppercase":  RunnableLambda(lambda text: text.upper()),       # 分支2: 转大写
+    "reversed":   RunnableLambda(lambda text: text[::-1]),         # 分支3: 反转
+    "word_count": RunnableLambda(lambda text: len(text.split())),  # 分支4: 统计词数
+})
+
+result = parallel_chain.invoke("Hello World LangChain")
+print(result)
+```
+
+在 LCEL 中，{"key": runnable} 这种字典写法会被自动编译为 RunnableParallel({"key": runnable})。也就是说，你不需要显式写 RunnableParallel(...)，写个字典就行。
+
+这个"并行分析 + 汇总比较"的模式，在企业级应用里有个正式名称——Map-Reduce。
+
+- Map 阶段：把大任务拆成多个可以并行的小任务，分头执行。
+- Reduce 阶段：把分散的结果汇总成一个完整输出。
+
+### 5.7 RunnablePassthrough
+
+RunnablePassthrough 做的事情就是把输入原封不动地传到输出。使用示例如下：
+
+```python
+from langchain_core.runnables import RunnablePassthrough, RunnableParallel
+
+# ============================================================
+# 经典场景：保留原始数据 + 同时计算新字段
+# ============================================================
+chain = RunnableParallel({
+    "raw_data": RunnablePassthrough(),              # 完整输入，原样保留
+    "text_length": lambda x: len(x["text"]),        # 同时计算长度
+    "is_long": lambda x: len(x["text"]) > 20,       # 同时判断是否够长
+})
+
+result = chain.invoke({"text": "LangChain is a framework for building LLM applications."})
+print(result)
+# 输出: {
+#   'raw_data': {'text': 'LangChain is a framework for building LLM applications.'},
+#   'text_length': 55,
+#   'is_long': True
+# }
+# 原始数据和新计算结果都在一个字典里
+```
+
+### 5.8 RunnableLambda
+
+RunnableLambda 是一个通用的函数包装器。任何 Python 函数——只要它有输入参数和返回值——包一层 RunnableLambda 就能变成 Runnable，然后放进 | 链里。
+
+### 5.9 三种调用方式
+
+常用的调用方式有三种：invoke、batch和stream，单次请求用 invoke，批量数据用 batch，需要实时反馈（聊天界面）用 stream。
