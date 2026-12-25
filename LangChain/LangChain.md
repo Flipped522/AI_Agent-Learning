@@ -1060,3 +1060,77 @@ print(f"AI: {r2.content}")
 print("\n=== 第三轮（基于历史继续提问）===")
 r3 = chat(SESSION_ID, "帮我推荐3个适合Python程序员学习的进阶方向。")
 print(f"AI: {r3.content}")
+
+```
+
+### 5.12 自动重试
+
+在调用模型时，可能会遇到网络抖动、API 暂时不可用等问题。遇到这类问题可以通过自动重试with_retry解决。如下所示：
+
+```python
+import os
+from pathlib import Path
+from dotenv import load_dotenv
+load_dotenv(Path(__file__).resolve().parent / ".env")
+
+from langchain_openai import ChatOpenAI
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.output_parsers import StrOutputParser
+
+llm = ChatOpenAI(
+    model=os.environ["OPENAI_MODEL"],
+    api_key=os.environ["OPENAI_API_KEY"],
+    base_url=os.getenv("OPENAI_BASE_URL") or None,
+)
+prompt = ChatPromptTemplate.from_template("翻译成英文：{text}")
+
+# .with_retry(stop_after_attempt=3)：失败自动重试，最多3次
+chain_with_retry = prompt | llm.with_retry(stop_after_attempt=3) | StrOutputParser()
+
+result = chain_with_retry.invoke({"text": "人工智能正在改变世界"})
+print(result)
+```
+
+不过自动重试不可以随便使用，只是生成文字这种操作没有安全问题，可以放心使用，但是有的操作会涉及到创建订单或者扣款这类操作，使用自动重试可能会对订单进行重复操作，这种就会有安全问题。
+
+### 5.13 模型回退
+
+在有时候，主模型可能会因为限流、欠费等问题不可用，此时可以设置一个备用的模型，主模型无法调用时会自动切换到备用模型上，如下所示：
+
+```python
+import os
+from pathlib import Path
+from dotenv import load_dotenv
+load_dotenv(Path(__file__).resolve().parent / ".env")
+
+from langchain_openai import ChatOpenAI
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.output_parsers import StrOutputParser
+
+prompt = ChatPromptTemplate.from_template("翻译成英文：{text}")
+
+common = {
+    "api_key": os.environ["OPENAI_API_KEY"],
+    "base_url": os.getenv("OPENAI_BASE_URL") or None,
+    "timeout": 5,
+    "max_retries": 1,
+}
+
+# 主模型（能力强但可能不稳定）
+primary_llm = ChatOpenAI(model=os.environ["OPENAI_MODEL"], **common)
+
+# 备用模型（可另外配置 OPENAI_FALLBACK_MODEL；未配置时仍用主模型演示流程）
+fallback_llm = ChatOpenAI(
+    model=os.getenv("OPENAI_FALLBACK_MODEL") or os.environ["OPENAI_MODEL"],
+    **common,
+)
+
+# 自动回退机制
+robust_llm = primary_llm.with_fallbacks([fallback_llm])
+
+# 使用时完全不需要关心底层切换
+chain = prompt | robust_llm | StrOutputParser()
+result = chain.invoke({"text": "人工智能正在改变世界"})
+print(result)
+```
+
