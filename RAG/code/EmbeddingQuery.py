@@ -10,7 +10,7 @@ PROJECT_DIR = Path(__file__).resolve().parent
 load_dotenv(PROJECT_DIR / ".env", override=False)
 
 SOURCE_DIR = PROJECT_DIR / "data"
-DOCX_PATH = SOURCE_DIR / "project_apollo_architecture.docx"
+DOCX_PATH = SOURCE_DIR / "LangChain.docx"
 # 模型已随项目放在 .models 下，首次运行不再联网下载。
 MODEL_DIR = PROJECT_DIR / ".models" / "bge-base-zh-v1.5"
 
