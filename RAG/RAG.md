@@ -603,3 +603,126 @@ LangChain 中的 Embeddings 抽象主要提供两个入口：
 
 效果可以看**三个指标。**Hit：关心有没有找到；Recall：需要的依据找齐多少；MRR：第一段正确依据出现得多早。
 
+## 6 向量存储和检索
+
+### 6.1 向量数据库
+
+要在资料库中查找和问题相关的内容，这是个相似性的问题，这时候就要把问题编码转换成向量，再到同一空间里找相近的文本块。向量数据库保存的不只是向量，还要管理正文、元数据、索引和查询。向量数据库找的是对应的候选。
+
+选择向量存储工具时，要结合目前已有的工具来进行选择，根据自带的向量能力是否够用、需求大小、是否需要独立服务等来进行选择。
+
+### 6.2 Milvus架构
+
+Milvus 可以先按职责理解：请求接入、数据写入、查询与搜索、索引构建、数据与日志存储。
+
+```mermaid
+flowchart TD
+    A[Python 客户端 / Attu] --> B[请求接入与协调]
+    B --> C[数据写入]
+    B --> F[查询与搜索]
+    C --> D[数据与日志存储]
+    D --> E[索引构建与整理]
+    D --> F
+    E --> F
+```
+
+Milvus Standalone 由如下三个容器组成：
+
+> milvus-standalone：Milvus本体，接收写入和查询请求 
+> milvus-etcd：保存元数据                      
+> milvus-minio：保存向量和日志等数据文件        
+
+拆成三个，是因为这三个消耗资源的方式不一样，有时候写入和存储压力大，有时候查询压力大，如果作为一个整体，可能其他方面的工作效率也会降低。拆开成三个，当某一个压力大时，单独去拓展即可。
+
+### 6.3 Collection、实体与数据类型
+
+Milvus 按“数据库 → Collection → 实体”组织数据。Collection 可以类比表，字段可以类比列，每个实体可以类比一条记录，但向量字段还要声明维度和检索索引。
+
+Collection Schema 定义字段名称与类型。常见类型如下：
+
+| 类别         | 类型                                         | 保存什么                                     |
+| ------------ | -------------------------------------------- | -------------------------------------------- |
+| 稠密向量     | FLOAT_VECTOR                                 | 32 位浮点数序列                              |
+| 其他稠密表示 | FLOAT16_VECTOR、BFLOAT16_VECTOR、INT8_VECTOR | 不同数值精度或编码的向量，支持情况看服务版本 |
+| 稀疏向量     | SPARSE_FLOAT_VECTOR                          | 非零坐标与对应浮点权重                       |
+| 二进制向量   | BINARY_VECTOR                                | 按位表示的向量                               |
+| 文本         | VARCHAR                                      | 字符串，长度上限按 UTF-8 字节检查            |
+| 整数         | INT8、INT16、INT32、INT64                    | 整数数值                                     |
+| 浮点数       | FLOAT、DOUBLE                                | 不同精度的浮点数                             |
+| 布尔         | BOOL                                         | 真或假                                       |
+| 数组         | ARRAY                                        | 同类元素组成的有序集合                       |
+| 结构化信息   | JSON                                         | 键值形式的元数据                             |
+
+**主键**用于唯一识别实体，常用 INT64 或 VARCHAR。启用 AutoID 时由服务生成主键，插入时不需要手工传入。
+
+### 6.4 稠密向量和稀疏向量
+
+稠密向量是固定长度的数值序列，通常利用整体表示比较语义。稀疏向量只保存少量非零坐标及其权重，便于保留词项相关的匹配信息。
+
+在实际使用中，由于不同的话术都存在一些专业属于，检索时既要理解整体意思，也要保留这些术语的差异，所以同时使用两类表示。
+
+### 6.5 向量索引
+
+索引是附加在数据之上的搜索结构，用来减少查找代价的。不同字段和数据类型适用的索引不同。
+
+####  6.5.1 HNSW：分层近邻图
+
+HNSW 可以理解为分层的近邻图。上层较稀疏，便于远距离导航；底层更密，帮助细查候选。它减少了全量比较，但需要图结构内存，并且属于近似搜索。
+
+#### 6.5.2 FLAT：精确比较
+
+FLAT 逐一比较查询向量与存储向量。它在给定向量、度量和过滤范围下做精确搜索，可作为小规模基线。这里的“精确”是计算意义上的最近邻，不是说最近的文本一定能回答问题。
+
+#### 6.5.3 SPARSE_INVERTED_INDEX：倒排结构
+
+SPARSE_INVERTED_INDEX 利用倒排结构。把某个非零坐标出现在哪些实体中先记录下来，查询出现相同坐标时，先定位相关候选，再计算分数。
+
+### 6.6 创建Collection
+
+创建资料集合的步骤主要有构建schema字段、配置索引和创建Collection。如下所示：
+
+```python
+import os
+
+from dotenv import load_dotenv
+from pymilvus import DataType, MilvusClient
+
+load_dotenv()
+
+COLLECTION_NAME = os.getenv("MILVUS_COLLECTION", "vibe_course_rag_ch5")
+DEMO_NAME = COLLECTION_NAME + "_schema_demo"
+DENSE_DIM = 1024
+TEXT_MAX_BYTES = 8192
+
+client = MilvusClient(
+    uri=os.getenv("MILVUS_URI", "http://127.0.0.1:19530"),
+    token=os.getenv("MILVUS_TOKEN", ""),
+)
+
+if client.has_collection(DEMO_NAME):
+    print("复用已有结构：", DEMO_NAME)
+else:
+    schema = client.create_schema(auto_id=True, enable_dynamic_field=False)
+    schema.add_field("id", DataType.INT64, is_primary=True)
+    schema.add_field("vector", DataType.FLOAT_VECTOR, dim=DENSE_DIM)
+    schema.add_field("sparse_vector", DataType.SPARSE_FLOAT_VECTOR)
+    schema.add_field("text", DataType.VARCHAR, max_length=TEXT_MAX_BYTES)
+    schema.add_field("metadata", DataType.JSON)
+
+    indexes = client.prepare_index_params()
+    indexes.add_index(
+        field_name="vector",
+        index_type="HNSW",
+        metric_type="L2",
+        params={"M": 16, "efConstruction": 128},
+    )
+    indexes.add_index(
+        field_name="sparse_vector",
+        index_type="SPARSE_INVERTED_INDEX",
+        metric_type="IP",
+    )
+    client.create_collection(DEMO_NAME, schema=schema, index_params=indexes)
+    print("已创建：", DEMO_NAME)
+
+print(client.describe_collection(DEMO_NAME))
+client.close()
