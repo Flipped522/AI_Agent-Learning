@@ -23,7 +23,7 @@ PROJECT_DIR = Path(__file__).resolve().parent
 load_dotenv(PROJECT_DIR / ".env", override=False)
 
 SOURCE_DIR = PROJECT_DIR / "资料"
-DOCX_PATH = SOURCE_DIR / "1.LangChain.docx"
+DOCX_PATH = SOURCE_DIR / "LangChain.docx"
 
 DEMO_QUESTION = "为什么需要 LangChain 框架？"
 
